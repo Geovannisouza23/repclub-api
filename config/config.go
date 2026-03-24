@@ -3,7 +3,6 @@ package config
 import (
 	"log"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/joho/godotenv"
@@ -15,7 +14,7 @@ type Config struct {
 	JWTSecret           string
 	EnableMockSession   bool
 	AWSRegion           string
-	AWSEndpointURL      string
+	DynamoEndpointURL   string
 	AWSAccessKeyID      string
 	AWSSecretAccessKey  string
 	AWSSessionToken     string
@@ -27,6 +26,11 @@ type Config struct {
 	DynamoPaymentsTable string
 	StripeSecretKey     string
 	StripeWebhookSecret string
+	StripeCurrency      string
+	StripeSuccessURL    string
+	StripeCancelURL     string
+	EmailFrom           string
+	ContactEmailTo      string
 	FrontendURL         string
 	AdminEmail          string
 	AdminPassword       string
@@ -41,9 +45,9 @@ func Load() *Config {
 		AppEnv:              getEnv("APP_ENV", "development"),
 		AppPort:             getEnv("APP_PORT", "8080"),
 		JWTSecret:           getEnv("JWT_SECRET", "change-me"),
-		EnableMockSession:   getEnvAsBool("ENABLE_MOCK_SESSION", true),
+		EnableMockSession:   getEnvAsBool("ENABLE_MOCK_SESSION", false),
 		AWSRegion:           getEnv("AWS_REGION", "us-east-1"),
-		AWSEndpointURL:      getEnv("AWS_ENDPOINT_URL", ""),
+		DynamoEndpointURL:   getEnv("DYNAMO_ENDPOINT_URL", ""),
 		AWSAccessKeyID:      getEnv("AWS_ACCESS_KEY_ID", ""),
 		AWSSecretAccessKey:  getEnv("AWS_SECRET_ACCESS_KEY", ""),
 		AWSSessionToken:     getEnv("AWS_SESSION_TOKEN", ""),
@@ -55,6 +59,11 @@ func Load() *Config {
 		DynamoPaymentsTable: getEnv("DYNAMO_PAYMENTS_TABLE", "Payments"),
 		StripeSecretKey:     getEnv("STRIPE_SECRET_KEY", ""),
 		StripeWebhookSecret: getEnv("STRIPE_WEBHOOK_SECRET", ""),
+		StripeCurrency:      getEnv("STRIPE_CURRENCY", "eur"),
+		StripeSuccessURL:    getEnv("STRIPE_SUCCESS_URL", "http://localhost:3000/checkout/success"),
+		StripeCancelURL:     getEnv("STRIPE_CANCEL_URL", "http://localhost:3000/checkout/cancel"),
+		EmailFrom:           getEnv("EMAIL_FROM", ""),
+		ContactEmailTo:      getEnv("CONTACT_EMAIL_TO", ""),
 		FrontendURL:         getEnv("FRONTEND_URL", "http://localhost:3000"),
 		AdminEmail:          getEnv("ADMIN_EMAIL", "admin@repclub.local"),
 		AdminPassword:       getEnv("ADMIN_PASSWORD", "admin12345"),
@@ -64,16 +73,6 @@ func Load() *Config {
 func getEnv(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
 		return value
-	}
-	return fallback
-}
-
-func getEnvAsInt(key string, fallback int) int {
-	if value := os.Getenv(key); value != "" {
-		parsed, err := strconv.Atoi(value)
-		if err == nil {
-			return parsed
-		}
 	}
 	return fallback
 }

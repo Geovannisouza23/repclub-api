@@ -8,6 +8,10 @@ import (
 )
 
 func RequestLogger(logger *log.Logger) gin.HandlerFunc {
+	if logger == nil {
+		logger = log.Default()
+	}
+
 	return func(c *gin.Context) {
 		start := time.Now()
 		c.Next()

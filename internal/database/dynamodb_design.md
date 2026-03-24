@@ -4,7 +4,7 @@ This design keeps each bounded context in its own table while using targeted GSI
 
 ## 1. Users
 - PK: user_id (S)
-- Attributes: name, email, phone, created_at
+- Attributes: name, email, phone, disabled, password_hash, created_at
 - Optional GSI: gsi_email (PK: email) for unique email lookups during auth.
 
 ## 2. MembershipPlans
@@ -43,7 +43,7 @@ This design keeps each bounded context in its own table while using targeted GSI
 
 ## 6. Payments
 - PK: payment_id (S)
-- Attributes: user_id, stripe_payment_id, amount, status, created_at
+- Attributes: user_id, plan_id, checkout_session_id, stripe_payment_id, currency, amount, status, created_at
 - GSI: gsi_user_id_created_at
   - PK: user_id
   - SK: created_at
@@ -56,3 +56,10 @@ This design keeps each bounded context in its own table while using targeted GSI
 - Move heavy admin analytics to pre-aggregated metrics table if usage grows.
 - Use conditional writes to avoid accidental overwrite on create operations.
 - Store all date/time values as RFC3339 UTC strings.
+- Current table names are configurable via env:
+  - DYNAMO_USERS_TABLE
+  - DYNAMO_PLANS_TABLE
+  - DYNAMO_MEMBERSHIPS_TABLE
+  - DYNAMO_SLOTS_TABLE
+  - DYNAMO_BOOKINGS_TABLE
+  - DYNAMO_PAYMENTS_TABLE

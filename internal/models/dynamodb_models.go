@@ -5,6 +5,7 @@ type UserItem struct {
 	Name         string `json:"name" dynamodbav:"name"`
 	Email        string `json:"email" dynamodbav:"email"`
 	Phone        string `json:"phone" dynamodbav:"phone"`
+	Disabled     bool   `json:"disabled" dynamodbav:"disabled"`
 	PasswordHash string `json:"-" dynamodbav:"password_hash"`
 	CreatedAt    string `json:"created_at" dynamodbav:"created_at"`
 }
@@ -46,7 +47,10 @@ type BookingItem struct {
 type PaymentItem struct {
 	PaymentID       string `json:"payment_id" dynamodbav:"payment_id"`
 	UserID          string `json:"user_id" dynamodbav:"user_id"`
+	PlanID          string `json:"plan_id" dynamodbav:"plan_id"`
+	CheckoutSession string `json:"checkout_session_id" dynamodbav:"checkout_session_id"`
 	StripePaymentID string `json:"stripe_payment_id" dynamodbav:"stripe_payment_id"`
+	Currency        string `json:"currency" dynamodbav:"currency"`
 	Amount          int64  `json:"amount" dynamodbav:"amount"`
 	Status          string `json:"status" dynamodbav:"status"`
 	CreatedAt       string `json:"created_at" dynamodbav:"created_at"`
@@ -68,5 +72,7 @@ const (
 	BookingStatusBooked    = "booked"
 	BookingStatusCancelled = "cancelled"
 
+	PaymentStatusPending   = "pending"
 	PaymentStatusSucceeded = "succeeded"
+	PaymentStatusFailed    = "failed"
 )

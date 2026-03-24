@@ -27,7 +27,7 @@ func NewDynamoDBClient(ctx context.Context, cfg *config.Config) (*dynamodb.Clien
 
 	accessKey := cfg.AWSAccessKeyID
 	secretKey := cfg.AWSSecretAccessKey
-	if cfg.AWSEndpointURL != "" && accessKey == "" && secretKey == "" {
+	if cfg.DynamoEndpointURL != "" && accessKey == "" && secretKey == "" {
 		// LocalStack/DynamoDB local use static placeholder credentials.
 		accessKey = "test"
 		secretKey = "test"
@@ -40,10 +40,10 @@ func NewDynamoDBClient(ctx context.Context, cfg *config.Config) (*dynamodb.Clien
 		)))
 	}
 
-	if cfg.AWSEndpointURL != "" {
+	if cfg.DynamoEndpointURL != "" {
 		resolver := aws.EndpointResolverWithOptionsFunc(func(service, region string, options ...interface{}) (aws.Endpoint, error) {
 			if service == dynamodb.ServiceID {
-				return aws.Endpoint{URL: cfg.AWSEndpointURL, HostnameImmutable: true}, nil
+				return aws.Endpoint{URL: cfg.DynamoEndpointURL, HostnameImmutable: true}, nil
 			}
 			return aws.Endpoint{}, &aws.EndpointNotFoundError{}
 		})

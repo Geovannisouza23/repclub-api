@@ -23,16 +23,19 @@ func main() {
 	}
 	tables := database.DynamoTableNames(cfg)
 	dynamoRepo := repository.NewDynamoRepository(dynamoClient, tables)
+	emailService := services.NewEmailService(ctx, cfg, logger)
 	authService := services.NewAuthService(
 		dynamoRepo,
+		emailService,
 		cfg.JWTSecret,
 		cfg.AdminEmail,
 		cfg.AdminPassword,
 		cfg.EnableMockSession,
 	)
-	authHandler := handlers.NewAuthHandler(authService)
+	authHandler := handlers.NewAuthHandler(authService, emailService)
 	dynamoService := services.NewDynamoService(dynamoRepo)
-	dynamoHandler := handlers.NewDynamoAPIHandler(dynamoService)
+	stripeService := services.NewStripeService(dynamoRepo, cfg, emailService)
+	dynamoHandler := handlers.NewDynamoAPIHandler(dynamoService, stripeService, emailService)
 
 	r := routes.SetupDynamoRouter(routes.DynamoDependencies{
 		AuthHandler: authHandler,

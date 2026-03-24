@@ -16,15 +16,18 @@ import (
 
 var ErrEmailAlreadyRegistered = errors.New("email already registered")
 var ErrInvalidCredentials = errors.New("invalid credentials")
+var ErrPasswordResetUnavailable = errors.New("password reset is not available for this account")
 
 type AuthService interface {
 	Register(ctx context.Context, name, email, phone, password string) (*models.UserItem, error)
 	Login(ctx context.Context, email, password string) (string, *models.UserItem, error)
+	ForgotPassword(ctx context.Context, email string) error
 	CreateMockSession(ctx context.Context, userID, name, email, role string) (string, *models.UserItem, error)
 }
 
 type authService struct {
 	repo               repository.DynamoRepository
+	emailService       EmailService
 	jwtSecret          string
 	adminEmail         string
 	adminPassword      string
@@ -35,6 +38,7 @@ var ErrMockSessionDisabled = errors.New("mock session is disabled")
 
 func NewAuthService(
 	repo repository.DynamoRepository,
+	emailService EmailService,
 	jwtSecret string,
 	adminEmail string,
 	adminPassword string,
@@ -42,6 +46,7 @@ func NewAuthService(
 ) AuthService {
 	return &authService{
 		repo:               repo,
+		emailService:       emailService,
 		jwtSecret:          jwtSecret,
 		adminEmail:         strings.TrimSpace(strings.ToLower(adminEmail)),
 		adminPassword:      adminPassword,
@@ -127,6 +132,9 @@ func (s *authService) Login(ctx context.Context, email, password string) (string
 	if user == nil {
 		return "", nil, ErrInvalidCredentials
 	}
+	if user.Disabled {
+		return "", nil, ErrUserDisabled
+	}
 	if user.PasswordHash == "" {
 		return "", nil, ErrInvalidCredentials
 	}
@@ -151,8 +159,64 @@ func (s *authService) Login(ctx context.Context, email, password string) (string
 	return tokenString, user, nil
 }
 
+func (s *authService) ForgotPassword(ctx context.Context, email string) error {
+	email = strings.TrimSpace(strings.ToLower(email))
+	if email == "" {
+		return errors.New("email is required")
+	}
+	if s.emailService == nil || !s.emailService.Available() {
+		return ErrPasswordResetUnavailable
+	}
+	if email == s.adminEmail {
+		return nil
+	}
+
+	user, err := s.repo.GetUserByEmail(ctx, email)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return nil
+	}
+	if user.Disabled {
+		return nil
+	}
+
+	temporaryPassword, err := generateTemporaryPassword()
+	if err != nil {
+		return err
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(temporaryPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return err
+	}
+
+	oldHash := user.PasswordHash
+	updatedUser, err := s.repo.UpdateUserPasswordHash(ctx, user.UserID, string(hash))
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().UTC()
+	dateValue, timeValue := FormatEmailDateTime(now)
+	if err := s.emailService.SendPasswordReset(ctx, updatedUser.Email, PasswordResetEmailData{
+		UserName:          updatedUser.Name,
+		TemporaryPassword: temporaryPassword,
+		Date:              dateValue,
+		Time:              timeValue,
+	}); err != nil {
+		_, rollbackErr := s.repo.UpdateUserPasswordHash(ctx, user.UserID, oldHash)
+		if rollbackErr != nil {
+			return errors.Join(ErrPasswordResetUnavailable, err, rollbackErr)
+		}
+		return errors.Join(ErrPasswordResetUnavailable, err)
+	}
+
+	return nil
+}
+
 func (s *authService) CreateMockSession(ctx context.Context, userID, name, email, role string) (string, *models.UserItem, error) {
-	_ = ctx
 	if !s.enabledMockSession {
 		return "", nil, ErrMockSessionDisabled
 	}
@@ -181,6 +245,14 @@ func (s *authService) CreateMockSession(ctx context.Context, userID, name, email
 		CreatedAt: now.Format(time.RFC3339),
 	}
 
+	if role != "admin" {
+		persistedUser, err := s.ensureMockUser(ctx, user)
+		if err != nil {
+			return "", nil, err
+		}
+		user = persistedUser
+	}
+
 	claims := jwt.MapClaims{
 		"sub":   user.UserID,
 		"email": user.Email,
@@ -195,4 +267,34 @@ func (s *authService) CreateMockSession(ctx context.Context, userID, name, email
 	}
 
 	return tokenString, user, nil
+}
+
+func (s *authService) ensureMockUser(ctx context.Context, candidate *models.UserItem) (*models.UserItem, error) {
+	existingByID, err := s.repo.GetUserByID(ctx, candidate.UserID)
+	if err != nil {
+		return nil, err
+	}
+	if existingByID != nil {
+		if existingByID.Disabled {
+			return nil, ErrUserDisabled
+		}
+		return existingByID, nil
+	}
+
+	existingByEmail, err := s.repo.GetUserByEmail(ctx, candidate.Email)
+	if err != nil {
+		return nil, err
+	}
+	if existingByEmail != nil {
+		if existingByEmail.Disabled {
+			return nil, ErrUserDisabled
+		}
+		return existingByEmail, nil
+	}
+
+	if err := s.repo.CreateUser(ctx, *candidate); err != nil {
+		return nil, err
+	}
+
+	return candidate, nil
 }

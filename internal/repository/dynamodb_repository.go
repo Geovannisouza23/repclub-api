@@ -32,6 +32,8 @@ type DynamoRepository interface {
 	GetUserByEmail(ctx context.Context, email string) (*models.UserItem, error)
 	ListUsers(ctx context.Context, limit int32) ([]models.UserItem, error)
 	UpdateUserProfile(ctx context.Context, userID, name, email, phone string) (*models.UserItem, error)
+	SetUserDisabled(ctx context.Context, userID string, disabled bool) (*models.UserItem, error)
+	UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string) (*models.UserItem, error)
 
 	CreateMembership(ctx context.Context, membership models.MembershipItem) error
 	GetMembershipByID(ctx context.Context, membershipID string) (*models.MembershipItem, error)
@@ -50,11 +52,14 @@ type DynamoRepository interface {
 	UpdateBookingStatus(ctx context.Context, bookingID, status string) error
 
 	CreatePayment(ctx context.Context, payment models.PaymentItem) error
+	GetPaymentByID(ctx context.Context, paymentID string) (*models.PaymentItem, error)
+	UpdatePayment(ctx context.Context, payment models.PaymentItem) error
 	ListPayments(ctx context.Context, limit int32) ([]models.PaymentItem, error)
 	GetUserPayments(ctx context.Context, userID string, limit int32) ([]models.PaymentItem, error)
 
 	CreatePlan(ctx context.Context, plan models.MembershipPlanItem) error
 	DeletePlan(ctx context.Context, planID string) error
+	GetPlanByID(ctx context.Context, planID string) (*models.MembershipPlanItem, error)
 	GetPlans(ctx context.Context, limit int32) ([]models.MembershipPlanItem, error)
 	CountActiveMemberships(ctx context.Context) (int64, error)
 
@@ -204,6 +209,52 @@ func (r *dynamoRepository) UpdateUserProfile(ctx context.Context, userID, name, 
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("update user profile: %w", err)
+	}
+
+	return r.GetUserByID(ctx, userID)
+}
+
+func (r *dynamoRepository) SetUserDisabled(ctx context.Context, userID string, disabled bool) (*models.UserItem, error) {
+	_, err := r.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(r.tables.Users),
+		Key: map[string]ddbtypes.AttributeValue{
+			"user_id": &ddbtypes.AttributeValueMemberS{Value: userID},
+		},
+		UpdateExpression: aws.String("SET disabled = :disabled"),
+		ExpressionAttributeValues: map[string]ddbtypes.AttributeValue{
+			":disabled": &ddbtypes.AttributeValueMemberBOOL{Value: disabled},
+		},
+		ConditionExpression: aws.String("attribute_exists(user_id)"),
+	})
+	if err != nil {
+		var conditionalErr *ddbtypes.ConditionalCheckFailedException
+		if errors.As(err, &conditionalErr) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("set user disabled: %w", err)
+	}
+
+	return r.GetUserByID(ctx, userID)
+}
+
+func (r *dynamoRepository) UpdateUserPasswordHash(ctx context.Context, userID, passwordHash string) (*models.UserItem, error) {
+	_, err := r.client.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(r.tables.Users),
+		Key: map[string]ddbtypes.AttributeValue{
+			"user_id": &ddbtypes.AttributeValueMemberS{Value: userID},
+		},
+		UpdateExpression: aws.String("SET password_hash = :password_hash"),
+		ExpressionAttributeValues: map[string]ddbtypes.AttributeValue{
+			":password_hash": &ddbtypes.AttributeValueMemberS{Value: passwordHash},
+		},
+		ConditionExpression: aws.String("attribute_exists(user_id)"),
+	})
+	if err != nil {
+		var conditionalErr *ddbtypes.ConditionalCheckFailedException
+		if errors.As(err, &conditionalErr) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("update user password hash: %w", err)
 	}
 
 	return r.GetUserByID(ctx, userID)
@@ -546,6 +597,48 @@ func (r *dynamoRepository) CreatePayment(ctx context.Context, payment models.Pay
 	return nil
 }
 
+func (r *dynamoRepository) GetPaymentByID(ctx context.Context, paymentID string) (*models.PaymentItem, error) {
+	out, err := r.client.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: aws.String(r.tables.Payments),
+		Key: map[string]ddbtypes.AttributeValue{
+			"payment_id": &ddbtypes.AttributeValueMemberS{Value: paymentID},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get payment: %w", err)
+	}
+	if len(out.Item) == 0 {
+		return nil, nil
+	}
+
+	var payment models.PaymentItem
+	if err := attributevalue.UnmarshalMap(out.Item, &payment); err != nil {
+		return nil, err
+	}
+	return &payment, nil
+}
+
+func (r *dynamoRepository) UpdatePayment(ctx context.Context, payment models.PaymentItem) error {
+	item, err := attributevalue.MarshalMap(payment)
+	if err != nil {
+		return err
+	}
+
+	_, err = r.client.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName:           aws.String(r.tables.Payments),
+		Item:                item,
+		ConditionExpression: aws.String("attribute_exists(payment_id)"),
+	})
+	if err != nil {
+		var conditionalErr *ddbtypes.ConditionalCheckFailedException
+		if errors.As(err, &conditionalErr) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("update payment: %w", err)
+	}
+	return nil
+}
+
 func (r *dynamoRepository) GetUserPayments(ctx context.Context, userID string, limit int32) ([]models.PaymentItem, error) {
 	if limit <= 0 {
 		limit = 100
@@ -611,6 +704,27 @@ func (r *dynamoRepository) CreatePlan(ctx context.Context, plan models.Membershi
 		return fmt.Errorf("create plan: %w", err)
 	}
 	return nil
+}
+
+func (r *dynamoRepository) GetPlanByID(ctx context.Context, planID string) (*models.MembershipPlanItem, error) {
+	out, err := r.client.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: aws.String(r.tables.Plans),
+		Key: map[string]ddbtypes.AttributeValue{
+			"plan_id": &ddbtypes.AttributeValueMemberS{Value: planID},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get plan: %w", err)
+	}
+	if len(out.Item) == 0 {
+		return nil, nil
+	}
+
+	var plan models.MembershipPlanItem
+	if err := attributevalue.UnmarshalMap(out.Item, &plan); err != nil {
+		return nil, err
+	}
+	return &plan, nil
 }
 
 func (r *dynamoRepository) DeletePlan(ctx context.Context, planID string) error {

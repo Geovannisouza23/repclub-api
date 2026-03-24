@@ -27,9 +27,7 @@ services:
     env_file:
       - .env
     environment:
-      AWS_ENDPOINT_URL: http://localstack:4566
-      AWS_ACCESS_KEY_ID: test
-      AWS_SECRET_ACCESS_KEY: test
+      DYNAMO_ENDPOINT_URL: http://localstack:4566
       AWS_EC2_METADATA_DISABLED: "true"
     ports:
       - "8080:8080"

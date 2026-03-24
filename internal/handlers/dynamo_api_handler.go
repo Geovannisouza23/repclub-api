@@ -16,8 +16,50 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func moneyToCents(value any) (int64, error) {
+	switch v := value.(type) {
+	case nil:
+		return 0, nil
+	case float64:
+		// JSON numbers decode as float64. Convert BRL-style major units to cents.
+		return int64(math.Round(v * 100)), nil
+	case int:
+		return int64(v) * 100, nil
+	case int32:
+		return int64(v) * 100, nil
+	case int64:
+		return v * 100, nil
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return 0, nil
+		}
+		// Accept "80,00" or "80.00"
+		trimmed = strings.ReplaceAll(trimmed, ",", ".")
+		parsed, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid price: %q", v)
+		}
+		return int64(math.Round(parsed * 100)), nil
+	default:
+		return 0, fmt.Errorf("invalid price type: %T", value)
+	}
+}
+
+func centsToMoneyString(cents int64) string {
+	abs := cents
+	sign := ""
+	if cents < 0 {
+		sign = "-"
+		abs = -cents
+	}
+	return fmt.Sprintf("%s%d.%02d", sign, abs/100, abs%100)
+}
+
 type DynamoAPIHandler struct {
-	service services.DynamoService
+	service       services.DynamoService
+	stripeService services.StripeService
+	emailService  services.EmailService
 }
 
 type pageMeta struct {
@@ -78,15 +120,37 @@ type adminCreateMembershipRequest struct {
 type createPlanRequest struct {
 	Name         string `json:"name"`
 	Description  string `json:"description"`
-	Price        int64  `json:"price"`
+	Price        any    `json:"price"`
+	PriceCents   int64  `json:"priceCents"`
 	DurationDays int    `json:"durationDays"`
 }
 
-func NewDynamoAPIHandler(service services.DynamoService) *DynamoAPIHandler {
-	return &DynamoAPIHandler{service: service}
+type createCheckoutSessionRequest struct {
+	PlanID        string `json:"planId"`
+	PlanIDSnake   string `json:"plan_id"`
+	SuccessURL    string `json:"successUrl"`
+	SuccessURLAlt string `json:"success_url"`
+	CancelURL     string `json:"cancelUrl"`
+	CancelURLAlt  string `json:"cancel_url"`
+}
+
+type contactFormRequest struct {
+	Name    string `json:"name"`
+	Email   string `json:"email"`
+	Subject string `json:"subject"`
+	Message string `json:"message"`
+}
+
+func NewDynamoAPIHandler(service services.DynamoService, stripeService services.StripeService, emailService services.EmailService) *DynamoAPIHandler {
+	return &DynamoAPIHandler{service: service, stripeService: stripeService, emailService: emailService}
 }
 
 func (h *DynamoAPIHandler) UpdateUser(c *gin.Context) {
+	targetUserID, ok := resolveScopedUserID(c, c.Param("id"))
+	if !ok {
+		return
+	}
+
 	var req updateUserRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeMessageError(c, http.StatusBadRequest, err.Error())
@@ -97,7 +161,7 @@ func (h *DynamoAPIHandler) UpdateUser(c *gin.Context) {
 		return
 	}
 
-	user, err := h.service.UpdateUserProfile(c.Request.Context(), c.Param("id"), req.Name, strings.ToLower(strings.TrimSpace(req.Email)), strings.TrimSpace(req.Phone))
+	user, err := h.service.UpdateUserProfile(c.Request.Context(), targetUserID, req.Name, strings.ToLower(strings.TrimSpace(req.Email)), strings.TrimSpace(req.Phone))
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			writeMessageError(c, http.StatusNotFound, "user not found")
@@ -118,7 +182,12 @@ func (h *DynamoAPIHandler) UpdateUser(c *gin.Context) {
 }
 
 func (h *DynamoAPIHandler) GetUserMembership(c *gin.Context) {
-	membership, err := h.service.GetUserMembership(c.Request.Context(), c.Param("userId"))
+	targetUserID, ok := resolveScopedUserID(c, c.Param("userId"))
+	if !ok {
+		return
+	}
+
+	membership, err := h.service.GetUserMembership(c.Request.Context(), targetUserID)
 	if err != nil {
 		writeMessageError(c, http.StatusInternalServerError, err.Error())
 		return
@@ -149,6 +218,9 @@ func (h *DynamoAPIHandler) CancelMembership(c *gin.Context) {
 		writeMessageError(c, http.StatusNotFound, "membership not found")
 		return
 	}
+	if !authorizeSelfOrAdmin(c, membership.UserID) {
+		return
+	}
 
 	if err := h.service.CancelMembership(c.Request.Context(), c.Param("membershipId")); err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
@@ -157,13 +229,6 @@ func (h *DynamoAPIHandler) CancelMembership(c *gin.Context) {
 		}
 		writeMessageError(c, http.StatusInternalServerError, err.Error())
 		return
-	}
-
-	if membership.UserID != "" {
-		if err := h.service.DeleteUser(c.Request.Context(), membership.UserID); err != nil && !errors.Is(err, repository.ErrNotFound) {
-			writeMessageError(c, http.StatusInternalServerError, err.Error())
-			return
-		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "Membership cancelled"})
@@ -211,6 +276,14 @@ func (h *DynamoAPIHandler) CreateBooking(c *gin.Context) {
 		CreatedAt: now.Format(time.RFC3339),
 	}
 	if err := h.service.CreateBooking(c.Request.Context(), booking); err != nil {
+		if errors.Is(err, services.ErrActiveMembershipRequired) {
+			writeMessageError(c, http.StatusForbidden, "active membership required to book sessions")
+			return
+		}
+		if errors.Is(err, services.ErrDuplicateBooking) {
+			writeMessageError(c, http.StatusConflict, "user already has a booking for this slot")
+			return
+		}
 		writeMessageError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -229,6 +302,18 @@ func (h *DynamoAPIHandler) CreateBooking(c *gin.Context) {
 		trainer = slot.Trainer
 	}
 
+	if user, err := h.service.GetUserByID(c.Request.Context(), booking.UserID); err == nil && user != nil && strings.TrimSpace(user.Email) != "" {
+		details := fmt.Sprintf("slot=%s", booking.SlotID)
+		_ = h.emailService.SendBookingConfirmation(c.Request.Context(), user.Email, services.BookingConfirmationEmailData{
+			UserName:       user.Name,
+			Date:           date,
+			Time:           timeValue,
+			Trainer:        trainer,
+			BookingDetails: details,
+			BookingID:      booking.BookingID,
+		})
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"message": "Session booked",
 		"booking": gin.H{
@@ -243,8 +328,45 @@ func (h *DynamoAPIHandler) CreateBooking(c *gin.Context) {
 	})
 }
 
+func (h *DynamoAPIHandler) ContactForm(c *gin.Context) {
+	var req contactFormRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeMessageError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.Email) == "" || strings.TrimSpace(req.Message) == "" {
+		writeMessageError(c, http.StatusBadRequest, "name, email and message are required")
+		return
+	}
+
+	now := time.Now().UTC()
+	dateValue, timeValue := services.FormatEmailDateTime(now)
+	subject := strings.TrimSpace(req.Subject)
+	if subject == "" {
+		subject = "Website contact form"
+	}
+	if err := h.emailService.SendContactFormMessage(c.Request.Context(), services.ContactFormEmailData{
+		UserName:  strings.TrimSpace(req.Name),
+		UserEmail: strings.TrimSpace(strings.ToLower(req.Email)),
+		Subject:   subject,
+		Message:   strings.TrimSpace(req.Message),
+		Date:      dateValue,
+		Time:      timeValue,
+	}); err != nil {
+		writeMessageError(c, http.StatusServiceUnavailable, "failed to send contact message")
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"message": "Contact message received"})
+}
+
 func (h *DynamoAPIHandler) GetUserBookings(c *gin.Context) {
-	bookings, err := h.service.GetUserBookings(c.Request.Context(), c.Param("userId"), 300)
+	targetUserID, ok := resolveScopedUserID(c, c.Param("userId"))
+	if !ok {
+		return
+	}
+
+	bookings, err := h.service.GetUserBookings(c.Request.Context(), targetUserID, 300)
 	if err != nil {
 		writeMessageError(c, http.StatusInternalServerError, err.Error())
 		return
@@ -292,7 +414,12 @@ func (h *DynamoAPIHandler) CancelBooking(c *gin.Context) {
 }
 
 func (h *DynamoAPIHandler) GetUserPayments(c *gin.Context) {
-	payments, err := h.service.GetUserPayments(c.Request.Context(), c.Param("userId"), 300)
+	targetUserID, ok := resolveScopedUserID(c, c.Param("userId"))
+	if !ok {
+		return
+	}
+
+	payments, err := h.service.GetUserPayments(c.Request.Context(), targetUserID, 300)
 	if err != nil {
 		writeMessageError(c, http.StatusInternalServerError, err.Error())
 		return
@@ -300,22 +427,108 @@ func (h *DynamoAPIHandler) GetUserPayments(c *gin.Context) {
 
 	out := make([]gin.H, 0, len(payments))
 	for _, p := range payments {
-		status := "pending"
-		if p.Status == models.PaymentStatusSucceeded {
-			status = "paid"
-		}
 		out = append(out, gin.H{
 			"id":          p.PaymentID,
 			"user_id":     p.UserID,
+			"plan_id":     p.PlanID,
 			"amount":      p.Amount,
 			"amountEur":   p.Amount,
+			"currency":    p.Currency,
 			"description": "Membership payment",
-			"status":      status,
+			"status":      paymentStatusLabel(p.Status),
 			"paid_at":     p.CreatedAt,
 		})
 	}
 
 	c.JSON(http.StatusOK, gin.H{"payments": out})
+}
+
+func (h *DynamoAPIHandler) CreateCheckoutSession(c *gin.Context) {
+	userID, _ := c.Get("userID")
+	authUserID, _ := userID.(string)
+	if strings.TrimSpace(authUserID) == "" {
+		writeMessageError(c, http.StatusUnauthorized, "invalid user in token")
+		return
+	}
+
+	var req createCheckoutSessionRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeMessageError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	planID := strings.TrimSpace(req.PlanID)
+	if planID == "" {
+		planID = strings.TrimSpace(req.PlanIDSnake)
+	}
+	if planID == "" {
+		writeMessageError(c, http.StatusBadRequest, "planId is required")
+		return
+	}
+
+	successURL := strings.TrimSpace(req.SuccessURL)
+	if successURL == "" {
+		successURL = strings.TrimSpace(req.SuccessURLAlt)
+	}
+	cancelURL := strings.TrimSpace(req.CancelURL)
+	if cancelURL == "" {
+		cancelURL = strings.TrimSpace(req.CancelURLAlt)
+	}
+
+	checkoutSession, err := h.stripeService.CreateCheckoutSession(c.Request.Context(), services.CheckoutSessionInput{
+		UserID:     authUserID,
+		PlanID:     planID,
+		SuccessURL: successURL,
+		CancelURL:  cancelURL,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrUserNotFound):
+			writeMessageError(c, http.StatusNotFound, "user not found")
+		case errors.Is(err, services.ErrPlanNotFound):
+			writeMessageError(c, http.StatusNotFound, "plan not found")
+		case errors.Is(err, services.ErrActiveMembershipExists):
+			writeMessageError(c, http.StatusConflict, "user already has an active membership")
+		case errors.Is(err, services.ErrStripeNotConfigured), errors.Is(err, services.ErrInvalidStripeConfig):
+			writeMessageError(c, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeMessageError(c, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"message":      "Checkout session created",
+		"paymentId":    checkoutSession.PaymentID,
+		"sessionId":    checkoutSession.SessionID,
+		"checkoutUrl":  checkoutSession.URL,
+		"checkout_url": checkoutSession.URL,
+		"payment_id":   checkoutSession.PaymentID,
+		"session_id":   checkoutSession.SessionID,
+	})
+}
+
+func (h *DynamoAPIHandler) StripeWebhook(c *gin.Context) {
+	payload, err := c.GetRawData()
+	if err != nil {
+		writeMessageError(c, http.StatusBadRequest, "failed to read webhook body")
+		return
+	}
+
+	err = h.stripeService.HandleWebhook(c.Request.Context(), payload, c.GetHeader("Stripe-Signature"))
+	if err != nil {
+		switch {
+		case errors.Is(err, services.ErrInvalidStripeSignature):
+			writeMessageError(c, http.StatusBadRequest, "invalid stripe signature")
+		case errors.Is(err, services.ErrStripeNotConfigured), errors.Is(err, services.ErrInvalidStripeConfig):
+			writeMessageError(c, http.StatusServiceUnavailable, err.Error())
+		default:
+			writeMessageError(c, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{"received": true})
 }
 
 func (h *DynamoAPIHandler) AdminListUsers(c *gin.Context) {
@@ -339,6 +552,7 @@ func (h *DynamoAPIHandler) AdminListUsers(c *gin.Context) {
 			"name":      u.Name,
 			"email":     u.Email,
 			"phone":     u.Phone,
+			"disabled":  u.Disabled,
 			"role":      roleFromUserID(u.UserID),
 			"createdAt": u.CreatedAt,
 		})
@@ -366,6 +580,7 @@ func (h *DynamoAPIHandler) AdminGetUserByID(c *gin.Context) {
 			"name":      user.Name,
 			"email":     user.Email,
 			"phone":     user.Phone,
+			"disabled":  user.Disabled,
 			"role":      roleFromUserID(user.UserID),
 			"createdAt": user.CreatedAt,
 		},
@@ -382,12 +597,46 @@ func (h *DynamoAPIHandler) AdminDisableUser(c *gin.Context) {
 		writeMessageError(c, http.StatusBadRequest, "userId is required")
 		return
 	}
-	_, err := h.service.GetUserByID(c.Request.Context(), req.UserID)
+	user, err := h.service.DisableUser(c.Request.Context(), req.UserID)
 	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeMessageError(c, http.StatusNotFound, "user not found")
+			return
+		}
 		writeMessageError(c, http.StatusInternalServerError, err.Error())
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "User disabled"})
+	c.JSON(http.StatusOK, gin.H{
+		"message":  "User disabled",
+		"userId":   user.UserID,
+		"disabled": user.Disabled,
+	})
+}
+
+func (h *DynamoAPIHandler) AdminDeleteUser(c *gin.Context) {
+	userID := strings.TrimSpace(c.Param("id"))
+	if userID == "" {
+		writeMessageError(c, http.StatusBadRequest, "user id is required")
+		return
+	}
+	if roleFromUserID(userID) == "admin" {
+		writeMessageError(c, http.StatusForbidden, "admin user cannot be deleted")
+		return
+	}
+
+	if err := h.service.DeleteUser(c.Request.Context(), userID); err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeMessageError(c, http.StatusNotFound, "user not found")
+			return
+		}
+		writeMessageError(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "User deleted",
+		"userId":  userID,
+	})
 }
 
 func (h *DynamoAPIHandler) AdminResetPassword(c *gin.Context) {
@@ -400,7 +649,30 @@ func (h *DynamoAPIHandler) AdminResetPassword(c *gin.Context) {
 		writeMessageError(c, http.StatusBadRequest, "userId is required")
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "Password reset requested"})
+	user, temporaryPassword, err := h.service.ResetUserPassword(c.Request.Context(), req.UserID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			writeMessageError(c, http.StatusNotFound, "user not found")
+			return
+		}
+		writeMessageError(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	now := time.Now().UTC()
+	dateValue, timeValue := services.FormatEmailDateTime(now)
+	if strings.TrimSpace(user.Email) != "" {
+		_ = h.emailService.SendAdminPasswordChangeNotification(c.Request.Context(), user.Email, services.AdminPasswordChangeEmailData{
+			UserName:          user.Name,
+			TemporaryPassword: temporaryPassword,
+			Date:              dateValue,
+			Time:              timeValue,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"message":           "Password reset completed",
+		"userId":            user.UserID,
+		"temporaryPassword": temporaryPassword,
+	})
 }
 
 func (h *DynamoAPIHandler) AdminListBookings(c *gin.Context) {
@@ -685,7 +957,8 @@ func (h *DynamoAPIHandler) AdminListPlans(c *gin.Context) {
 			"id":           p.PlanID,
 			"name":         p.Name,
 			"description":  p.Description,
-			"price":        p.Price,
+			"price":        centsToMoneyString(p.Price),
+			"priceCents":   p.Price,
 			"durationDays": p.DurationDays,
 		})
 	}
@@ -707,9 +980,25 @@ func (h *DynamoAPIHandler) AdminCreatePlan(c *gin.Context) {
 		PlanID:       slugID("plan", req.Name),
 		Name:         req.Name,
 		Description:  req.Description,
-		Price:        req.Price,
+		Price:        0,
 		DurationDays: req.DurationDays,
 	}
+
+	if req.PriceCents > 0 {
+		plan.Price = req.PriceCents
+	} else {
+		cents, err := moneyToCents(req.Price)
+		if err != nil {
+			writeMessageError(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		plan.Price = cents
+	}
+	if plan.Price <= 0 {
+		writeMessageError(c, http.StatusBadRequest, "price is required")
+		return
+	}
+
 	if err := h.service.CreatePlan(c.Request.Context(), plan); err != nil {
 		if errors.Is(err, repository.ErrAlreadyExists) {
 			writeMessageError(c, http.StatusConflict, "plan already exists")
@@ -743,10 +1032,6 @@ func (h *DynamoAPIHandler) AdminListPayments(c *gin.Context) {
 	search := strings.ToLower(strings.TrimSpace(c.Query("search")))
 	items := make([]gin.H, 0)
 	for _, p := range payments {
-		status := "pending"
-		if p.Status == models.PaymentStatusSucceeded {
-			status = "paid"
-		}
 		candidate := strings.ToLower(fmt.Sprintf("%s %s %s", p.PaymentID, p.UserID, p.StripePaymentID))
 		if search != "" && !strings.Contains(candidate, search) {
 			continue
@@ -754,12 +1039,15 @@ func (h *DynamoAPIHandler) AdminListPayments(c *gin.Context) {
 		items = append(items, gin.H{
 			"id":                  p.PaymentID,
 			"user_id":             p.UserID,
+			"plan_id":             p.PlanID,
 			"amount":              p.Amount,
 			"amountEur":           p.Amount,
+			"currency":            p.Currency,
 			"description":         "Membership payment",
-			"status":              status,
+			"status":              paymentStatusLabel(p.Status),
 			"paid_at":             p.CreatedAt,
 			"stripeTransactionId": p.StripePaymentID,
+			"checkoutSessionId":   p.CheckoutSession,
 		})
 	}
 
@@ -836,4 +1124,68 @@ func paginate(items []gin.H, page, pageSize int) ([]gin.H, pageMeta) {
 
 func writeMessageError(c *gin.Context, status int, message string) {
 	c.JSON(status, gin.H{"message": message})
+}
+
+func paymentStatusLabel(status string) string {
+	switch status {
+	case models.PaymentStatusSucceeded:
+		return "paid"
+	case models.PaymentStatusFailed:
+		return "failed"
+	default:
+		return "pending"
+	}
+}
+
+func authorizeSelfOrAdmin(c *gin.Context, targetUserID string) bool {
+	targetUserID = strings.TrimSpace(targetUserID)
+	if targetUserID == "" {
+		writeMessageError(c, http.StatusBadRequest, "invalid user id")
+		return false
+	}
+
+	requester, _ := c.Get("userID")
+	requesterID, _ := requester.(string)
+	requesterID = strings.TrimSpace(requesterID)
+
+	roleValue, _ := c.Get("role")
+	role, _ := roleValue.(string)
+
+	if requesterID == targetUserID || role == "admin" {
+		return true
+	}
+
+	writeMessageError(c, http.StatusForbidden, "forbidden")
+	return false
+}
+
+func resolveScopedUserID(c *gin.Context, requestedUserID string) (string, bool) {
+	requester, _ := c.Get("userID")
+	requesterID, _ := requester.(string)
+	requesterID = strings.TrimSpace(requesterID)
+	if requesterID == "" {
+		writeMessageError(c, http.StatusUnauthorized, "invalid user in token")
+		return "", false
+	}
+
+	roleValue, _ := c.Get("role")
+	role, _ := roleValue.(string)
+	if role == "admin" {
+		targetUserID := strings.TrimSpace(requestedUserID)
+		if targetUserID == "" {
+			writeMessageError(c, http.StatusBadRequest, "invalid user id")
+			return "", false
+		}
+		return targetUserID, true
+	}
+
+	targetUserID := strings.TrimSpace(requestedUserID)
+	if targetUserID == "" || targetUserID == "undefined" || strings.EqualFold(targetUserID, "me") || strings.EqualFold(targetUserID, "self") {
+		return requesterID, true
+	}
+	if targetUserID != requesterID {
+		return requesterID, true
+	}
+
+	return requesterID, true
 }
